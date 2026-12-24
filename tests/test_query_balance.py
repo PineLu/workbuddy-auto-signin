@@ -112,6 +112,21 @@ class QueryBalanceTests(unittest.TestCase):
         self.assertEqual(accounts["WorkBuddy"]["remaining_credits"], 23)
         self.assertEqual(accounts["WorkBuddy AI"]["remaining_credits"], 12)
 
+    def test_short_secrets_do_not_corrupt_balance_json(self):
+        for secret in ("1", "false"):
+            with self.subTest(secret=secret), \
+                    patch.dict(os.environ, {"WORKBUDDY_FEISHU_SECRET": secret}), \
+                    patch.object(signin, "_sensitive_values", set()), \
+                    patch.object(q, "run", return_value=(0, {
+                        "result": "BALANCE", "remaining_credits": 100,
+                        "is_paid_user": False, "plan": "plan-" + secret,
+                    })), patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                self.assertEqual(q.main(["--edition", "ai"]), 0)
+                account = json.loads(stdout.getvalue())["accounts"]["WorkBuddy AI"]
+                self.assertEqual(account["remaining_credits"], 100)
+                self.assertIs(account["is_paid_user"], False)
+                self.assertEqual(account["plan"], "plan-[REDACTED]")
+
     def test_missing_one_still_queries_other(self):
         with patch.object(q, "run", side_effect=[
             (1, {"result": "ERROR", "report": "missing"}),

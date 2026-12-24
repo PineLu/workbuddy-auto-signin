@@ -577,7 +577,8 @@ def find_workbuddy_runtime(edition=EDITION_CN):
     """找与凭据同版本的客户端运行时。WORKBUDDY_EXE 显式指定时始终优先。
 
     国内版与 AI 版互不回退：另一版客户端解不开这份信封（只会得到 KEY_MISMATCH），
-    找不到时如实报告 RUNTIME_NOT_FOUND 更容易排查。macOS 暂只支持国内版的 WorkBuddy.app。
+    找不到时如实报告 RUNTIME_NOT_FOUND 更容易排查。macOS 按版本分别查找
+    WorkBuddy.app 与 WorkBuddy AI.app。
     """
     override = os.environ.get("WORKBUDDY_EXE")
     if override:
@@ -594,8 +595,9 @@ def find_workbuddy_runtime(edition=EDITION_CN):
         for name in ("ProgramFiles", "ProgramFiles(x86)"):
             if os.environ.get(name):
                 candidates.append(os.path.join(os.environ[name], folder, exe))
-    elif sys.platform == "darwin" and edition == EDITION_CN:
-        candidates = [_mac_runtime(os.path.join(root, "WorkBuddy.app"))
+    elif sys.platform == "darwin":
+        bundle = "WorkBuddy AI.app" if edition == EDITION_AI else "WorkBuddy.app"
+        candidates = [_mac_runtime(os.path.join(root, bundle))
                       for root in ("/Applications", os.path.join(home, "Applications"))]
     elif sys.platform == "linux" and edition == EDITION_CN:
         candidates.append("/opt/WorkBuddy/workbuddy")
@@ -833,6 +835,8 @@ def find_auth_file():
         os.path.join(local, AI_AUTH_BASENAME),                                # Windows 桌面端（AI 版，旧位置）
         os.path.join(local, CLI_AUTH_BASENAME),                               # Windows CodeBuddy CLI / 插件
         os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端（旧位置）
+        os.path.join(home, "Library", "Application Support", AI_AUTH_BASENAME),   # macOS 桌面端（AI 版）
+        os.path.join(home, "Library", "Application Support", CLI_AUTH_BASENAME),  # macOS CodeBuddy CLI / 插件
         os.path.join(xdg_data, CLI_AUTH_BASENAME),                            # Linux CodeBuddy CLI
     ]
     if sys.platform == "linux":
@@ -3144,26 +3148,27 @@ def run_daily(headers, endpoint):
 
 
 KNOWN_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth",
-                 "status", "claim", "all", "doctor",
+                 "status", "balance", "claim", "all", "doctor",
                  "accounts", "bind", "use", "unbind", "help")
 # 账号管理命令：只操作账号清单，不联网。
 ACCOUNT_ACTIONS = ("accounts", "bind", "use", "unbind")
 # 轮转命令：绑定多个账号时，一个账号跑完自动切下一个。
-ROTATION_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth")
-# 涉及签到或成长中心写操作的命令共享运行锁。status 和 doctor 可直接执行。
-RUN_LOCK_ACTIONS = ROTATION_ACTIONS + ("claim", "all")
+ROTATION_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth", "balance")
+# 涉及签到或成长中心写操作的命令共享运行锁。status、balance 和 doctor 可直接执行。
+RUN_LOCK_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth", "claim", "all")
 
 
 def _help_output():
     return {"result": "HELP", "usage": [
-        "signin.py [auto|silent|growth|silent-poll|silent-growth|doctor|status|claim|all] "
+        "signin.py [auto|silent|growth|silent-poll|silent-growth|doctor|status|balance|claim|all] "
         "[--account <账号名|current>]",
         "signin.py bind <账号名> [--from <凭据文件>] [--force]",
         "signin.py accounts",
         "signin.py use <账号名>",
         "signin.py unbind <账号名>",
-    ], "report": "绑定多个账号后，auto/silent/growth/轮询会依次跑完全部账号；"
-                 "每个账号的凭据在 bind 时快照，重新登录后执行 bind <名字> --force 更新"}
+    ], "report": "绑定多个账号后，auto/silent/growth/轮询/balance 会依次跑完全部账号；"
+                 "每个账号的凭据在 bind 时快照，重新登录后执行 bind <名字> --force 更新；"
+                 "balance 只读查询积分余量，不签到、不领取"}
 
 
 def _parse_argv(argv):
@@ -3298,6 +3303,34 @@ def _dispatch(action, headers, endpoint):
     # 以下为交互式调试命令，输出原始返回。走 emit 而非 print，这样非法配置的
     # config_warning 同样能带出来（这些命令不会是 silent，仍然打到 stdout）
     steps = []
+    if action == "balance":
+        # 只读查询账号积分余量：接口不返回业务码以外的写操作，不签到、不领取。
+        bcode, bbody = post(endpoint + "/billing/meter/get-user-resource-summary",
+                            headers, {}, retry=True)
+        if bcode in (401, 403):
+            out = dict(_auth_failure(bcode), step="balance")
+            steps.append(out)
+            return 1, out, False, steps
+        ok = _api_json_success(bcode, bbody)
+        remaining = _format_credit_balance(dig(bbody, "TotalCredits")) if ok else None
+        if ok and remaining is None:
+            ok = False
+        if not ok:
+            out = {"result": "ERROR", "step": "balance", "http": bcode, "body": bbody,
+                   "report": "查询积分余额失败（HTTP %s）" % bcode, "needs_attention": True}
+            steps.append(out)
+            return 1, out, False, steps
+        plan = dig(bbody, "SubscriptionPackageName")
+        out = {"result": "BALANCE", "step": "balance", "http": bcode,
+               "remaining_credits": remaining,
+               "plan": plan if isinstance(plan, str) and plan else None,
+               "is_paid_user": bool(dig(bbody, "IsPaidUser")),
+               "report": "余额 %s 积分%s" % (
+                   remaining, "（%s）" % plan if isinstance(plan, str) and plan else ""),
+               "body": bbody, "needs_attention": False}
+        steps.append(out)
+        return 0, out, False, steps
+
     if action in ("status", "all"):
         scode, sbody = post(endpoint + "/v2/billing/meter/checkin-activity-status",
                             headers, retry=True)

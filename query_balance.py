@@ -164,7 +164,7 @@ def main(argv=None):
     parser.add_argument("--edition", choices=EDITIONS, help="仅查国内版 cn 或国际版 ai；默认两版均查")
     args = parser.parse_args(argv)
     code, result = run_all(args.edition)
-    print(signin._redact(json.dumps(result, ensure_ascii=False)))
+    print(json.dumps(signin._redact_output(result), ensure_ascii=False))
     return code
 
 

@@ -219,13 +219,26 @@ class RuntimeDiscoveryTests(unittest.TestCase):
             with patch.dict(os.environ, {"WORKBUDDY_EXE": exe}):
                 self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_AI), os.path.abspath(exe))
 
-    def test_macos_ai_has_no_implicit_runtime(self):
+    def test_macos_ai_runtime_requires_ai_bundle(self):
+        cn_runtime = "/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy"
+        ai_runtime = "/Applications/WorkBuddy AI.app/Contents/MacOS/Electron"
+
+        def fake_mac_runtime(bundle):
+            return ai_runtime if bundle.endswith("WorkBuddy AI.app") else cn_runtime
+
         with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {"WORKBUDDY_EXE": ""}), \
-                patch.object(signin, "_mac_runtime", return_value="/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy"), \
-                patch("os.path.isfile", return_value=True), patch("os.access", return_value=True):
-            with self.assertRaises(signin.AuthError):
+                patch.object(signin, "_mac_runtime", side_effect=fake_mac_runtime), \
+                patch("os.path.isfile", side_effect=lambda p: p == cn_runtime), \
+                patch("os.access", return_value=True):
+            with self.assertRaises(signin.AuthError) as caught:
                 signin.find_workbuddy_runtime(signin.EDITION_AI)
-            self.assertIn("WorkBuddy", signin.find_workbuddy_runtime(signin.EDITION_CN))
+            self.assertEqual(caught.exception.reason, "RUNTIME_NOT_FOUND")
+            self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_CN), cn_runtime)
+        with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {"WORKBUDDY_EXE": ""}), \
+                patch.object(signin, "_mac_runtime", side_effect=fake_mac_runtime), \
+                patch("os.path.isfile", side_effect=lambda p: p == ai_runtime), \
+                patch("os.access", return_value=True):
+            self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_AI), ai_runtime)
 
 
 if __name__ == "__main__":
